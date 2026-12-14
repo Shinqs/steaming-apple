@@ -1,0 +1,23 @@
+[Desktop Entry]
+Type=Application
+Name=Discover
+GenericName=Software Center
+GenericName[de]=Software-Center
+Icon=plasmadiscover
+TryExec=/usr/bin/python3
+Exec=/usr/bin/python3 -B /etc/steaming-lab/desktop-apps/browser-store.py discover %F
+Categories=System;PackageManager;Qt;KDE;
+MimeType=application/vnd.flatpak;application/vnd.flatpak.repo;application/vnd.flatpak.ref;
+StartupNotify=true
+Actions=Flathub;Updates;
+
+[Desktop Action Updates]
+Name=Updates
+Name[de]=Aktualisierungen
+Icon=system-software-update
+Exec=/usr/bin/python3 -B /etc/steaming-lab/desktop-apps/browser-store.py discover-updates
+
+[Desktop Action Flathub]
+Name=Search Flathub
+Name[de]=Flathub-Suche öffnen
+Exec=/usr/bin/python3 -B /etc/steaming-lab/desktop-apps/browser-store.py store

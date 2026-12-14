@@ -1,0 +1,14 @@
+
+libkrun v1.19.8 is built locally for arm64 with a patched static Venus renderer.
+The original libkrun binary and bottle hashes record the origin of the embedded
+AArch64 init. The active runtime is pinned separately in patched-runtime.sha256.
+libkrun source archive SHA-256: 8896c71117462f868f41d26efd157c3270091814eaab3af27ca70c6857a85eb2
+Statically linked virglrenderer: https://gitlab.freedesktop.org/slp/virglrenderer/-/tree/0.10.4e-krunkit
+Pinned virglrenderer commit: bfec2d27c3953ee0530c459c2f5d042c2b619fa1
+Pinned virglrenderer archive SHA-256: 09d000623fbdb966cb604eb48c962a0815e8142383e6066d6494809335b76dbb
+Local Venus fence lifetime patch SHA-256: 92c8906a44eed3692f446a2c678c26811296237e62b76172f0d3b30f66ebfa95
+Local display vsock send buffer patch SHA-256: bb210eda19bcdd262846be4c47c54f678068a30cd9e92dafa8bd6bee94ced994
+Local fixed display frame DAX patch SHA-256: 881af1384b2a96c91aa14a2199b4adaaeaa04b994fdb7457a5a50f3ca02a0d50
+Embedded AArch64 init SHA-256: aa464038bc88e24380df92d080972f24ab7f88612364e6929cdd4496d75c76c1
+The renderer license is in virglrenderer-COPYING and source notices are in
+virglrenderer-COPYRIGHT. The embedded Rutabaga license is in rutabaga_gfx-LICENSE.

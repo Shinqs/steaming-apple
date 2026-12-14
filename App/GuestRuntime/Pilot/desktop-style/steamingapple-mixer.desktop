@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Name=Lautstärke pro App
+Name[en]=App Volume Mixer
+GenericName=Lautstärkemixer
+GenericName[en]=Volume Mixer
+Comment=Gesamtlautstärke, Benachrichtigungstöne und laufende Wiedergaben regeln
+Comment[en]=Adjust master volume, notification sounds, and active playback streams
+Exec=/usr/bin/python3 -B /etc/steaming-lab/mixer.py
+TryExec=/usr/bin/python3
+Icon=audio-volume-high
+Terminal=false
+OnlyShowIn=KDE;
+Categories=Settings;AudioVideo;Audio;
+Keywords=audio;sound;volume;mixer;applications;notifications;playback;Ausgabe;Benachrichtigungen;Ton;Lautstärke;Lautstärkemixer;Wiedergabe;
+Keywords[en]=audio;sound;volume;mixer;applications;notifications;playback;
+Actions=Notifications;
+
+[Desktop Action Notifications]
+Name=Benachrichtigungen einstellen
+Name[en]=Notification Settings
+Exec=/usr/bin/kcmshell6 kcm_notifications

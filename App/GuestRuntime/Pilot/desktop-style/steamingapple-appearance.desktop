@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Desktop gestalten
+Name[en]=Desktop appearance
+Comment=Taskleiste und Hintergrund anpassen
+Exec=/usr/bin/python3 /usr/local/lib/steaming-apple/appearance.py
+Icon=preferences-desktop-theme
+Terminal=false
+OnlyShowIn=KDE;
+Categories=Settings;DesktopSettings;
+Keywords=Taskleiste;Glas;Hintergrund;Wallpaper;Dock;Panel;

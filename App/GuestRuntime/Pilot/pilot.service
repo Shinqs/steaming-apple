@@ -1,0 +1,14 @@
+[Unit]
+Description=Steaming Apple persistent Plasma session
+After=local-fs.target basic.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/sh /etc/steaming-lab/pilot-session.sh
+ExecStopPost=/usr/bin/echo STEAMINGAPPLE_PILOT_STOP $SERVICE_RESULT $EXIT_CODE $EXIT_STATUS
+ExecStopPost=/usr/bin/kill -s RTMIN+4 1
+OOMPolicy=continue
+TimeoutStartSec=infinity
+TimeoutStopSec=15
+StandardOutput=journal+console
+StandardError=inherit

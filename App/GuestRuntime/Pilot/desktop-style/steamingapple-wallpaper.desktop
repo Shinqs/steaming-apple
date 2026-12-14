@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Hintergrundbilder
+Name[en]=Wallpapers
+Comment=Choose a desktop wallpaper
+Comment[de]=Ein Hintergrundbild für den Desktop wählen
+Exec=systemsettings kcm_wallpaper
+TryExec=systemsettings
+Icon=preferences-desktop-wallpaper
+Terminal=false
+OnlyShowIn=KDE;
+Categories=Settings;DesktopSettings;
+Keywords=wallpaper;background;desktop;
+Keywords[de]=Hintergrundbild;Hintergrund;Desktop;

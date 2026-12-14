@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Discover · Flathub Search
+Name[de]=Discover · Flathub-Suche
+GenericName=Search and Install Apps
+GenericName[de]=Apps suchen und installieren
+Comment=Search Flathub directly if Discover shows an error
+Comment[de]=Bei einem Fehler in Discover direkt auf Flathub suchen
+Icon=system-software-install
+TryExec=/usr/bin/flatpak
+Exec=/usr/bin/python3 -B /etc/steaming-lab/desktop-apps/browser-store.py store
+Categories=System;PackageManager;
+Keywords=Discover;Flathub;Flatpak;Software;Apps;
+Keywords[de]=Discover;Flathub;Flatpak;Software;Apps;App-Suche;
+StartupNotify=false

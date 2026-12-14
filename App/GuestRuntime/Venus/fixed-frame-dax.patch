@@ -1,0 +1,1079 @@
+--- a/include/libkrun.h
++++ b/include/libkrun.h
+@@ -385,6 +385,23 @@
+ int32_t krun_add_virtiofs4(uint32_t ctx_id, const char *c_tag,
+                            const char *c_path, uint64_t shm_size,
+                            bool read_only, uint32_t semantics);
++
++#ifdef __APPLE__
++/**
++ * Adds a macOS virtio-fs device exposing only a fixed-size, writable DAX frame
++ * file named frame.bin. The device does not expose a host directory.
++ *
++ * c_tag must be a unique, nonempty ASCII tag of at most 35 bytes, using
++ * letters, digits, dot, underscore or hyphen. frame_fd must be an open
++ * read-write descriptor for the 12 MiB backing file. The library duplicates
++ * the descriptor and the caller retains ownership of the original.
++ * window_bytes must be 64 MiB.
++ *
++ * Returns zero on success or a negative error number on failure.
++ */
++int32_t krun_add_virtiofs_fixed_dax(uint32_t ctx_id, const char *c_tag,
++                                  int frame_fd, uint64_t window_bytes);
++#endif
+ 
+ /* Send the VFKIT magic after establishing the connection,
+    as required by gvproxy in vfkit mode. */
+--- a/src/libkrun/src/lib.rs
++++ b/src/libkrun/src/lib.rs
+@@ -6,6 +6,8 @@
+ use devices::virtio::balloon::FreePageReportingMode;
+ #[cfg(feature = "blk")]
+ use devices::virtio::block::{ImageType, SyncMode};
++#[cfg(all(target_os = "macos", not(any(feature = "tee", feature = "aws-nitro"))))]
++use devices::virtio::fs::{duplicate_frame_file, DAX_WINDOW_BYTES};
+ #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+ use devices::virtio::fs::passthrough::PermissionSemantics;
+ #[cfg(feature = "gpu")]
+@@ -623,6 +625,8 @@
+                 // Default to a conservative 512 MB window.
+                 shm_size: Some(1 << 29),
+                 read_only: false,
++                #[cfg(target_os = "macos")]
++                fixed_dax: None,
+                 virtual_entries: {
+                     #[allow(unused_mut)]
+                     let mut v = Vec::new();
+@@ -723,6 +727,10 @@
+     match CTX_MAP.lock().unwrap().entry(ctx_id) {
+         Entry::Occupied(mut ctx_cfg) => {
+             let cfg = ctx_cfg.get_mut();
++            #[cfg(target_os = "macos")]
++            if cfg.vmr.fs.iter().any(|fs| fs.fs_id == tag && fs.fixed_dax.is_some()) {
++                return -libc::EEXIST;
++            }
+             #[allow(unused_mut)]
+             let mut virtual_entries = Vec::new();
+             #[cfg(feature = "init-blob")]
+@@ -735,12 +743,63 @@
+                 semantics,
+                 shm_size: shm,
+                 read_only,
++                #[cfg(target_os = "macos")]
++                fixed_dax: None,
+                 virtual_entries,
+             });
+         }
+         Entry::Vacant(_) => return -libc::ENOENT,
+     }
+ 
++    KRUN_SUCCESS
++}
++
++#[allow(clippy::missing_safety_doc)]
++#[unsafe(no_mangle)]
++#[cfg(all(target_os = "macos", not(any(feature = "tee", feature = "aws-nitro"))))]
++pub unsafe extern "C" fn krun_add_virtiofs_fixed_dax(
++    ctx_id: u32,
++    c_tag: *const c_char,
++    frame_fd: c_int,
++    window_bytes: u64,
++) -> i32 {
++    if c_tag.is_null() || frame_fd < 0 || window_bytes != DAX_WINDOW_BYTES {
++        return -libc::EINVAL;
++    }
++
++    let tag = match CStr::from_ptr(c_tag).to_str() {
++        Ok(tag)
++            if (1..36).contains(&tag.len())
++                && tag
++                    .bytes()
++                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')) =>
++        {
++            tag
++        }
++        _ => return -libc::EINVAL,
++    };
++
++    let mut contexts = CTX_MAP.lock().unwrap();
++    let Some(ctx_cfg) = contexts.get_mut(&ctx_id) else {
++        return -libc::ENOENT;
++    };
++    if ctx_cfg.vmr.fs.iter().any(|fs| fs.fs_id == tag) {
++        return -libc::EEXIST;
++    }
++    let file = match duplicate_frame_file(frame_fd) {
++        Ok(file) => file,
++        Err(error) => return -error.raw_os_error().unwrap_or(libc::EINVAL),
++    };
++
++    ctx_cfg.vmr.add_fs_device(FsDeviceConfig {
++        fs_id: tag.to_string(),
++        shared_dir: None,
++        semantics: PermissionSemantics::LinuxSimplified,
++        shm_size: Some(DAX_WINDOW_BYTES as usize),
++        read_only: false,
++        fixed_dax: Some(std::sync::Arc::new(file)),
++        virtual_entries: Vec::new(),
++    });
+     KRUN_SUCCESS
+ }
+ 
+@@ -2491,6 +2550,8 @@
+                 // Default to a conservative 512 MB window.
+                 shm_size: Some(1 << 29),
+                 read_only: false,
++                #[cfg(target_os = "macos")]
++                fixed_dax: None,
+                 virtual_entries,
+             });
+ 
+--- a/src/vmm/src/builder.rs
++++ b/src/vmm/src/builder.rs
+@@ -205,6 +205,9 @@
+     RegisterEvent(EventManagerError),
+     /// Cannot initialize a MMIO Fs Device or add ad device to the MMIO Bus.
+     RegisterFsDevice(device_manager::mmio::Error),
++    /// Cannot initialize the fixed DAX export for an FS device.
++    #[cfg(target_os = "macos")]
++    FixedDax(io::Error),
+     // Cannot initialize a MMIO Fs Device or add ad device to the MMIO Bus.
+     RegisterConsoleDevice(device_manager::mmio::Error),
+     /// Cannot register SIGWINCH event file descriptor.
+@@ -414,6 +417,8 @@
+                     "Cannot initialize a MMIO Fs Device or add a device to the MMIO Bus. {err_msg}"
+                 )
+             }
++            #[cfg(target_os = "macos")]
++            FixedDax(ref err) => write!(f, "Cannot configure fixed DAX export. {err}"),
+             RegisterConsoleDevice(ref err) => {
+                 let mut err_msg = format!("{err}");
+                 err_msg = err_msg.replace('\"', "");
+@@ -2005,7 +2010,15 @@
+         }
+ 
+         #[cfg(target_os = "macos")]
+-        fs.lock().unwrap().set_map_sender(map_sender.clone());
++        {
++            let mut device = fs.lock().unwrap();
++            device.set_map_sender(map_sender.clone());
++            if let Some(file) = &config.fixed_dax {
++                device
++                    .set_fixed_dax(file.clone())
++                    .map_err(StartMicrovmError::FixedDax)?;
++            }
++        }
+ 
+         // The device mutex mustn't be locked here otherwise it will deadlock.
+         attach_mmio_device(vmm, id, intc.clone(), fs).map_err(RegisterFsDevice)?;
+--- a/src/vmm/src/vmm_config/fs.rs
++++ b/src/vmm/src/vmm_config/fs.rs
+@@ -2,6 +2,8 @@
+ use devices::virtio::fs::passthrough::PermissionSemantics;
+ #[cfg(not(feature = "aws-nitro"))]
+ use devices::virtio::fs::virtual_entry::VirtualDirEntry;
++#[cfg(target_os = "macos")]
++use std::{fs::File, sync::Arc};
+ 
+ #[derive(Clone, Debug)]
+ pub struct FsDeviceConfig {
+@@ -12,6 +14,8 @@
+     pub semantics: PermissionSemantics,
+     pub shm_size: Option<usize>,
+     pub read_only: bool,
++    #[cfg(target_os = "macos")]
++    pub fixed_dax: Option<Arc<File>>,
+     #[cfg(not(feature = "aws-nitro"))]
+     pub virtual_entries: Vec<VirtualDirEntry>,
+ }
+--- a/src/devices/src/virtio/fs/mod.rs
++++ b/src/devices/src/virtio/fs/mod.rs
+@@ -2,6 +2,8 @@
+ mod device;
+ #[allow(dead_code)]
+ mod filesystem;
++#[cfg(target_os = "macos")]
++mod fixed_dax;
+ pub mod fuse;
+ mod inode_alloc;
+ #[allow(dead_code)]
+@@ -31,6 +33,8 @@
+ pub use self::defs::uapi::VIRTIO_ID_FS as TYPE_FS;
+ pub use self::device::Fs;
+ pub use self::filesystem::ExportTable;
++#[cfg(target_os = "macos")]
++pub use self::fixed_dax::{duplicate_frame_file, FixedDaxFs, DAX_WINDOW_BYTES};
+ 
+ mod defs {
+     use super::super::QueueConfig;
+--- a/src/devices/src/virtio/fs/worker.rs
++++ b/src/devices/src/virtio/fs/worker.rs
+@@ -17,6 +17,8 @@
+ use super::augment_fs::AugmentFs;
+ use super::defs::{HPQ_INDEX, REQ_INDEX};
+ use super::descriptor_utils::{Reader, Writer};
++#[cfg(target_os = "macos")]
++use super::fixed_dax::{FixedDaxFs, DAX_WINDOW_BYTES};
+ use super::inode_alloc::InodeAllocator;
+ use super::null_fs::NullFs;
+ use super::passthrough::{self, PassthroughFs};
+@@ -26,6 +28,8 @@
+ use crate::virtio::{InterruptTransport, VirtioShmRegion};
+ 
+ enum FsServer {
++    #[cfg(target_os = "macos")]
++    FixedDax(Server<FixedDaxFs>),
+     ReadWrite(Server<AugmentFs<PassthroughFs>>),
+     ReadOnly(Server<AugmentFs<PassthroughFsRo>>),
+     Null(Server<AugmentFs<NullFs>>),
+@@ -42,6 +46,10 @@
+         #[cfg(target_os = "macos")] map_sender: &Option<Sender<WorkerMessage>>,
+     ) -> super::Result<usize> {
+         match self {
++            #[cfg(target_os = "macos")]
++            FsServer::FixedDax(s) => {
++                s.handle_message(r, w, false, shm_region, exit_code, map_sender)
++            }
+             FsServer::ReadWrite(s) => s.handle_message(
+                 r,
+                 w,
+@@ -102,31 +110,56 @@
+         stop_fd: EventFd,
+         exit_code: Arc<AtomicI32>,
+         #[cfg(target_os = "macos")] map_sender: Option<Sender<WorkerMessage>>,
++        #[cfg(target_os = "macos")] fixed_dax: Option<FixedDaxFs>,
+     ) -> Result<Self, io::Error> {
+-        let inode_alloc = Arc::new(InodeAllocator::new());
+-        let server = match passthrough_cfg {
+-            Some(cfg) if read_only => {
+-                let inner = PassthroughFsRo::new(cfg, inode_alloc.clone())?;
+-                FsServer::ReadOnly(Server::new(AugmentFs::new(
+-                    inner,
++        #[cfg(target_os = "macos")]
++        if fixed_dax.is_some()
++            && (passthrough_cfg.is_some()
++                || !virtual_entries.is_empty()
++                || read_only
++                || shm_region.as_ref().map(|region| region.size as u64) != Some(DAX_WINDOW_BYTES)
++                || map_sender.is_none())
++        {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "fixed DAX requires an exclusive 64 MiB mapping aperture",
++            ));
++        }
++
++        let standard_server = || -> io::Result<FsServer> {
++            let inode_alloc = Arc::new(InodeAllocator::new());
++            Ok(match passthrough_cfg {
++                Some(cfg) if read_only => {
++                    let inner = PassthroughFsRo::new(cfg, inode_alloc.clone())?;
++                    FsServer::ReadOnly(Server::new(AugmentFs::new(
++                        inner,
++                        &inode_alloc,
++                        virtual_entries,
++                    )))
++                }
++                Some(cfg) => {
++                    let inner = PassthroughFs::new(cfg, inode_alloc.clone())?;
++                    FsServer::ReadWrite(Server::new(AugmentFs::new(
++                        inner,
++                        &inode_alloc,
++                        virtual_entries,
++                    )))
++                }
++                None => FsServer::Null(Server::new(AugmentFs::new(
++                    NullFs,
+                     &inode_alloc,
+                     virtual_entries,
+-                )))
+-            }
+-            Some(cfg) => {
+-                let inner = PassthroughFs::new(cfg, inode_alloc.clone())?;
+-                FsServer::ReadWrite(Server::new(AugmentFs::new(
+-                    inner,
+-                    &inode_alloc,
+-                    virtual_entries,
+-                )))
+-            }
+-            None => FsServer::Null(Server::new(AugmentFs::new(
+-                NullFs,
+-                &inode_alloc,
+-                virtual_entries,
+-            ))),
++                ))),
++            })
+         };
++        #[cfg(target_os = "macos")]
++        let server = if let Some(backing) = fixed_dax {
++            FsServer::FixedDax(Server::new(backing))
++        } else {
++            standard_server()?
++        };
++        #[cfg(not(target_os = "macos"))]
++        let server = standard_server()?;
+         Ok(Self {
+             queues,
+             queue_evts,
+--- a/src/devices/src/virtio/fs/device.rs
++++ b/src/devices/src/virtio/fs/device.rs
+@@ -1,6 +1,8 @@
+ #[cfg(target_os = "macos")]
+ use crossbeam_channel::Sender;
+ use std::cmp;
++#[cfg(target_os = "macos")]
++use std::fs::File;
+ use std::io::Write;
+ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+ use std::sync::Arc;
+@@ -18,6 +20,8 @@
+     VirtioShmRegion,
+ };
+ use super::passthrough;
++#[cfg(target_os = "macos")]
++use super::FixedDaxFs;
+ use super::virtual_entry::VirtualDirEntry;
+ use super::worker::FsWorker;
+ use super::ExportTable;
+@@ -58,6 +62,8 @@
+     exit_code: Arc<AtomicI32>,
+     #[cfg(target_os = "macos")]
+     map_sender: Option<Sender<WorkerMessage>>,
++    #[cfg(target_os = "macos")]
++    fixed_dax: Option<FixedDaxFs>,
+ }
+ 
+ impl Fs {
+@@ -108,6 +114,8 @@
+             exit_code,
+             #[cfg(target_os = "macos")]
+             map_sender: None,
++            #[cfg(target_os = "macos")]
++            fixed_dax: None,
+         })
+     }
+ 
+@@ -137,6 +145,12 @@
+     #[cfg(target_os = "macos")]
+     pub fn set_map_sender(&mut self, map_sender: Sender<WorkerMessage>) {
+         self.map_sender = Some(map_sender);
++    }
++
++    #[cfg(target_os = "macos")]
++    pub fn set_fixed_dax(&mut self, file: Arc<File>) -> std::io::Result<()> {
++        self.fixed_dax = Some(FixedDaxFs::new(file)?);
++        Ok(())
+     }
+ }
+ 
+@@ -220,6 +234,8 @@
+             self.exit_code.clone(),
+             #[cfg(target_os = "macos")]
+             self.map_sender.clone(),
++            #[cfg(target_os = "macos")]
++            self.fixed_dax.clone(),
+         )
+         .map_err(|e| {
+             error!("virtio_fs: failed to create worker: {}", e);
+--- /dev/null
++++ b/src/devices/src/virtio/fs/fixed_dax.rs
+@@ -0,0 +1,522 @@
++//! Darwin virtio-fs export of one fixed, descriptor-backed display slot.
++//!
++//! The VMM device owns the backing state, even across a filesystem-worker
++//! reset. Only acknowledged removal releases an installed host mapping. Any
++//! mappings remaining at VM termination are released with the worker process.
++
++use crossbeam_channel::{bounded, Sender};
++use std::ffi::CStr;
++use std::fs::File;
++use std::io;
++use std::os::fd::AsRawFd;
++use std::ptr;
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++use utils::worker_message::WorkerMessage;
++
++use super::filesystem::{
++    Context, DirEntry, Entry, FileSystem, FsOptions, OpenOptions, RemovemappingOne, SetattrValid,
++    ZeroCopyReader, ZeroCopyWriter,
++};
++use super::fuse::{SetupmappingFlags, ROOT_ID};
++use crate::virtio::{bindings, linux_errno};
++
++mod validation;
++pub use validation::{duplicate_frame_file, DAX_WINDOW_BYTES};
++use validation::{validate_mapping, Mapping, DAX_GRANULE_BYTES, FRAME_FILE_BYTES};
++
++const FRAME_INODE: u64 = 2;
++const FRAME_NAME: &[u8] = b"frame.bin";
++const ATTRIBUTE_TIMEOUT: Duration = Duration::from_secs(60);
++const MAP_SLOTS: usize = (DAX_WINDOW_BYTES / DAX_GRANULE_BYTES) as usize;
++
++#[derive(Clone, Debug)]
++pub struct FixedDaxFs {
++    backing: Arc<Backing>,
++}
++
++#[derive(Debug)]
++struct Backing {
++    file: Arc<File>,
++    slices: Mutex<[Option<RegisteredSlice>; MAP_SLOTS]>,
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++enum MappingStatus {
++    Detached,
++    AwaitingAck,
++    Installed,
++}
++
++#[derive(Clone, Copy, Debug)]
++struct RegisteredSlice {
++    file_offset: u64,
++    guest_address: u64,
++    host_address: u64,
++    status: MappingStatus,
++}
++
++impl FixedDaxFs {
++    pub fn new(file: Arc<File>) -> io::Result<Self> {
++        validation::validate_frame_file(&file)?;
++        Ok(Self {
++            backing: Arc::new(Backing {
++                file,
++                slices: Mutex::new([None; MAP_SLOTS]),
++            }),
++        })
++    }
++
++    fn attributes(inode: u64) -> io::Result<bindings::stat64> {
++        // A stat contains only POD fields. Host metadata is intentionally not exposed.
++        let mut attributes: bindings::stat64 = unsafe { std::mem::zeroed() };
++        attributes.st_ino = inode;
++        attributes.st_blksize = 4096;
++        match inode {
++            ROOT_ID => {
++                attributes.st_mode = libc::S_IFDIR | 0o755;
++                attributes.st_nlink = 2;
++            }
++            FRAME_INODE => {
++                attributes.st_mode = libc::S_IFREG | 0o666;
++                attributes.st_nlink = 1;
++                attributes.st_size = FRAME_FILE_BYTES as libc::off_t;
++                attributes.st_blocks = (FRAME_FILE_BYTES / 512) as _;
++            }
++            _ => return Err(linux_errno::enoent()),
++        }
++        Ok(attributes)
++    }
++
++    fn entry(inode: u64) -> io::Result<Entry> {
++        Ok(Entry {
++            inode,
++            generation: 1,
++            attr: Self::attributes(inode)?,
++            attr_flags: 0,
++            attr_timeout: ATTRIBUTE_TIMEOUT,
++            entry_timeout: ATTRIBUTE_TIMEOUT,
++        })
++    }
++
++    fn require_frame(inode: u64) -> io::Result<()> {
++        match inode {
++            FRAME_INODE => Ok(()),
++            ROOT_ID => Err(linux_errno::eisdir()),
++            _ => Err(linux_errno::enoent()),
++        }
++    }
++
++    fn require_root(inode: u64) -> io::Result<()> {
++        match inode {
++            ROOT_ID => Ok(()),
++            FRAME_INODE => Err(io::Error::from_raw_os_error(libc::ENOTDIR)),
++            _ => Err(linux_errno::enoent()),
++        }
++    }
++
++    fn directory_entries(
++        offset: u64,
++        mut add_entry: impl FnMut(DirEntry) -> io::Result<usize>,
++    ) -> io::Result<()> {
++        let entries = [
++            (ROOT_ID, libc::DT_DIR, b".".as_slice()),
++            (ROOT_ID, libc::DT_DIR, b"..".as_slice()),
++            (FRAME_INODE, libc::DT_REG, FRAME_NAME),
++        ];
++        for (index, (ino, kind, name)) in entries.into_iter().enumerate() {
++            if (index as u64) < offset {
++                continue;
++            }
++            if add_entry(DirEntry {
++                ino,
++                offset: index as u64 + 1,
++                type_: u32::from(kind),
++                name,
++            })? == 0
++            {
++                break;
++            }
++        }
++        Ok(())
++    }
++
++    fn mapping_slice(
++        guest_base: u64,
++        aperture_bytes: u64,
++        file_offset: u64,
++        window_offset: u64,
++        length: u64,
++    ) -> io::Result<(usize, Mapping)> {
++        // Linux FUSE DAX registers individual 2 MiB chunks.
++        if aperture_bytes != DAX_WINDOW_BYTES || length != DAX_GRANULE_BYTES {
++            return Err(linux_errno::einval());
++        }
++        let mapping = validate_mapping(guest_base, file_offset, window_offset, length)
++            .map_err(|_| linux_errno::einval())?;
++        Ok(((window_offset / DAX_GRANULE_BYTES) as usize, mapping))
++    }
++}
++
++fn release_detached(slice: &mut Option<RegisteredSlice>) -> io::Result<()> {
++    let Some(mapping) = slice.as_ref() else {
++        return Ok(());
++    };
++    if mapping.status != MappingStatus::Detached {
++        return Err(linux_errno::einval());
++    }
++    // The address came from our mmap call and the VMM no longer references it.
++    let result = unsafe {
++        libc::munmap(
++            mapping.host_address as *mut libc::c_void,
++            DAX_GRANULE_BYTES as usize,
++        )
++    };
++    if result != 0 {
++        Err(linux_errno::linux_error(io::Error::last_os_error()))
++    } else {
++        *slice = None;
++        Ok(())
++    }
++}
++
++fn eio() -> io::Error {
++    io::Error::from_raw_os_error(libc::EIO)
++}
++
++fn erofs() -> io::Error {
++    io::Error::from_raw_os_error(libc::EROFS)
++}
++
++impl FileSystem for FixedDaxFs {
++    type Inode = u64;
++    type Handle = u64;
++
++    fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
++        Ok(capable & (FsOptions::DO_READDIRPLUS | FsOptions::READDIRPLUS_AUTO))
++    }
++
++    fn lookup(&self, _ctx: Context, parent: u64, name: &CStr) -> io::Result<Entry> {
++        Self::require_root(parent)?;
++        match name.to_bytes() {
++            b"." | b".." => Self::entry(ROOT_ID),
++            FRAME_NAME => Self::entry(FRAME_INODE),
++            _ => Err(linux_errno::enoent()),
++        }
++    }
++
++    fn getattr(
++        &self,
++        _ctx: Context,
++        inode: u64,
++        _handle: Option<u64>,
++    ) -> io::Result<(bindings::stat64, Duration)> {
++        Ok((Self::attributes(inode)?, ATTRIBUTE_TIMEOUT))
++    }
++
++    fn statfs(&self, _ctx: Context, inode: u64) -> io::Result<bindings::statvfs64> {
++        Self::attributes(inode)?;
++        // Values describe only the fixed export, independent of the host volume.
++        let mut stats: bindings::statvfs64 = unsafe { std::mem::zeroed() };
++        stats.f_bsize = 4096;
++        stats.f_frsize = stats.f_bsize;
++        stats.f_blocks = (FRAME_FILE_BYTES / 4096) as _;
++        stats.f_files = 2;
++        stats.f_namemax = 255;
++        Ok(stats)
++    }
++
++    fn access(&self, _ctx: Context, inode: u64, mask: u32) -> io::Result<()> {
++        let allowed = match inode {
++            ROOT_ID => libc::R_OK | libc::X_OK,
++            FRAME_INODE => libc::R_OK | libc::W_OK,
++            _ => return Err(linux_errno::enoent()),
++        };
++        if mask & !(allowed as u32) != 0 {
++            return Err(linux_errno::eacces());
++        }
++        Ok(())
++    }
++
++    fn open(
++        &self,
++        _ctx: Context,
++        inode: u64,
++        _kill_priv: bool,
++        flags: u32,
++    ) -> io::Result<(Option<u64>, OpenOptions)> {
++        Self::require_frame(inode)?;
++        let flags = flags as i32;
++        let forbidden = bindings::LINUX_O_APPEND
++            | bindings::LINUX_O_TRUNC
++            | bindings::LINUX_O_CREAT
++            | bindings::LINUX_O_EXCL;
++        if flags & forbidden != 0 {
++            return Err(erofs());
++        }
++        match flags & libc::O_ACCMODE {
++            libc::O_RDONLY | libc::O_RDWR => Ok((None, OpenOptions::empty())),
++            _ => Err(linux_errno::eacces()),
++        }
++    }
++
++    fn release(
++        &self,
++        _ctx: Context,
++        inode: u64,
++        _flags: u32,
++        _handle: u64,
++        _flush: bool,
++        _flock_release: bool,
++        _lock_owner: Option<u64>,
++    ) -> io::Result<()> {
++        Self::require_frame(inode)
++    }
++
++    fn opendir(
++        &self,
++        _ctx: Context,
++        inode: u64,
++        _flags: u32,
++    ) -> io::Result<(Option<u64>, OpenOptions)> {
++        Self::require_root(inode)?;
++        Ok((None, OpenOptions::empty()))
++    }
++
++    fn readdir<F>(
++        &self,
++        _ctx: Context,
++        inode: u64,
++        _handle: u64,
++        _size: u32,
++        offset: u64,
++        add_entry: F,
++    ) -> io::Result<()>
++    where
++        F: FnMut(DirEntry) -> io::Result<usize>,
++    {
++        Self::require_root(inode)?;
++        Self::directory_entries(offset, add_entry)
++    }
++
++    fn readdirplus<F>(
++        &self,
++        _ctx: Context,
++        inode: u64,
++        _handle: u64,
++        _size: u32,
++        offset: u64,
++        mut add_entry: F,
++    ) -> io::Result<()>
++    where
++        F: FnMut(DirEntry, Entry) -> io::Result<usize>,
++    {
++        Self::require_root(inode)?;
++        Self::directory_entries(offset, |item| {
++            let entry = Self::entry(item.ino)?;
++            add_entry(item, entry)
++        })
++    }
++
++    fn releasedir(&self, _ctx: Context, inode: u64, _flags: u32, _handle: u64) -> io::Result<()> {
++        Self::require_root(inode)
++    }
++
++    fn read<W: io::Write + ZeroCopyWriter>(
++        &self,
++        _ctx: Context,
++        inode: u64,
++        _handle: u64,
++        mut writer: W,
++        size: u32,
++        offset: u64,
++        _lock_owner: Option<u64>,
++        _flags: u32,
++    ) -> io::Result<usize> {
++        Self::require_frame(inode)?;
++        let count = u64::from(size).min(FRAME_FILE_BYTES.saturating_sub(offset));
++        if count == 0 {
++            return Ok(0);
++        }
++        writer
++            .write_from(&self.backing.file, count as usize, offset)
++            .map_err(linux_errno::linux_error)
++    }
++
++    fn setattr(
++        &self,
++        _ctx: Context,
++        _inode: u64,
++        _attr: bindings::stat64,
++        _handle: Option<u64>,
++        _valid: SetattrValid,
++    ) -> io::Result<(bindings::stat64, Duration)> {
++        Err(erofs())
++    }
++
++    fn write<R: io::Read + ZeroCopyReader>(
++        &self,
++        _ctx: Context,
++        _inode: u64,
++        _handle: u64,
++        _reader: R,
++        _size: u32,
++        _offset: u64,
++        _lock_owner: Option<u64>,
++        _delayed_write: bool,
++        _kill_priv: bool,
++        _flags: u32,
++    ) -> io::Result<usize> {
++        Err(erofs())
++    }
++
++    fn fallocate(
++        &self,
++        _ctx: Context,
++        _inode: u64,
++        _handle: u64,
++        _mode: u32,
++        _offset: u64,
++        _length: u64,
++    ) -> io::Result<()> {
++        Err(erofs())
++    }
++
++    fn setupmapping(
++        &self,
++        _ctx: Context,
++        inode: u64,
++        _handle: u64,
++        file_offset: u64,
++        length: u64,
++        flags: u64,
++        window_offset: u64,
++        guest_base: u64,
++        aperture_bytes: u64,
++        map_sender: &Option<Sender<WorkerMessage>>,
++    ) -> io::Result<()> {
++        Self::require_frame(inode)?;
++        let allowed = SetupmappingFlags::READ | SetupmappingFlags::WRITE;
++        if flags & SetupmappingFlags::READ.bits() == 0 || flags & !allowed.bits() != 0 {
++            return Err(linux_errno::einval());
++        }
++        let (index, mapping) =
++            Self::mapping_slice(guest_base, aperture_bytes, file_offset, window_offset, length)?;
++        let sender = map_sender.as_ref().ok_or_else(linux_errno::enosys)?;
++        let mut slices = self.backing.slices.lock().map_err(|_| eio())?;
++        let slot = &mut slices[index];
++        if let Some(slice) = slot {
++            if slice.status == MappingStatus::Detached {
++                release_detached(slot)?;
++            } else if slice.status == MappingStatus::Installed
++                && slice.file_offset == file_offset
++                && slice.guest_address == mapping.guest_address
++            {
++                // Linux can upgrade guest PTE permissions for the same chunk.
++                // The pinned host mapping already allows writes to the slot.
++                return Ok(());
++            } else {
++                return Err(linux_errno::einval());
++            }
++        }
++        validation::validate_frame_file(&self.backing.file).map_err(linux_errno::linux_error)?;
++
++        // The validated slice is within the fixed, aligned slot. The VMM uses
++        // writable host pages for its shared-memory registration.
++        let host = unsafe {
++            libc::mmap(
++                ptr::null_mut(),
++                length as usize,
++                libc::PROT_READ | libc::PROT_WRITE,
++                libc::MAP_SHARED,
++                self.backing.file.as_raw_fd(),
++                mapping.file_offset as libc::off_t,
++            )
++        };
++        if host == libc::MAP_FAILED {
++            return Err(linux_errno::linux_error(io::Error::last_os_error()));
++        }
++
++        *slot = Some(RegisteredSlice {
++            file_offset,
++            guest_address: mapping.guest_address,
++            host_address: host as u64,
++            status: MappingStatus::Detached,
++        });
++        let (reply, result) = bounded(1);
++        if sender
++            .send(WorkerMessage::GpuAddMapping(
++                reply,
++                host as u64,
++                mapping.guest_address,
++                mapping.length,
++            ))
++            .is_err()
++        {
++            release_detached(slot)?;
++            return Err(eio());
++        }
++        let registered = slot.as_mut().expect("new mapping exists");
++        registered.status = MappingStatus::AwaitingAck;
++        match result.recv() {
++            Ok(true) => {
++                registered.status = MappingStatus::Installed;
++                Ok(())
++            }
++            Ok(false) => {
++                registered.status = MappingStatus::Detached;
++                release_detached(slot)?;
++                Err(eio())
++            }
++            // The mapping may already be live. Preserve the backing address.
++            Err(_) => Err(eio()),
++        }
++    }
++
++    fn removemapping(
++        &self,
++        _ctx: Context,
++        requests: Vec<RemovemappingOne>,
++        guest_base: u64,
++        aperture_bytes: u64,
++        map_sender: &Option<Sender<WorkerMessage>>,
++    ) -> io::Result<()> {
++        let sender = map_sender.as_ref().ok_or_else(linux_errno::enosys)?;
++        let mut slices = self.backing.slices.lock().map_err(|_| eio())?;
++        let mut selected = [false; MAP_SLOTS];
++        for request in requests {
++            let (index, mapping) =
++                Self::mapping_slice(guest_base, aperture_bytes, 0, request.moffset, request.len)?;
++            if selected[index]
++                || !slices[index].is_some_and(|slice| slice.guest_address == mapping.guest_address)
++            {
++                return Err(linux_errno::einval());
++            }
++            selected[index] = true;
++        }
++
++        for (index, selected) in selected.into_iter().enumerate() {
++            if !selected {
++                continue;
++            }
++            let slot = &mut slices[index];
++            let slice = slot.as_mut().expect("validated mapping exists");
++            if slice.status != MappingStatus::Detached {
++                let (reply, result) = bounded(1);
++                sender
++                    .send(WorkerMessage::GpuRemoveMapping(
++                        reply,
++                        slice.guest_address,
++                        DAX_GRANULE_BYTES,
++                    ))
++                    .map_err(|_| eio())?;
++                if !matches!(result.recv(), Ok(true)) {
++                    return Err(eio());
++                }
++                slice.status = MappingStatus::Detached;
++            }
++            release_detached(slot)?;
++        }
++        Ok(())
++    }
++}
+--- /dev/null
++++ b/src/devices/src/virtio/fs/fixed_dax/validation.rs
+@@ -0,0 +1,174 @@
++//! Capability and range validation for the Sharp display DAX export.
++//!
++//! The caller creates the private backing file and retains exclusive control of
++//! its size and name. This module owns only its duplicate and never maps the file.
++
++use std::fs::File;
++use std::io;
++use std::os::fd::{AsRawFd, FromRawFd, RawFd};
++
++pub const FRAME_FILE_BYTES: u64 = 12 * 1024 * 1024;
++pub const DAX_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
++pub const DAX_GRANULE_BYTES: u64 = 2 * 1024 * 1024;
++
++/// Own a close-on-exec copy of an already-open writable regular backing file.
++pub fn duplicate_frame_file(fd: RawFd) -> io::Result<File> {
++    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
++    if duplicate < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    // The successful fcntl transferred ownership of the new descriptor.
++    let file = unsafe { File::from_raw_fd(duplicate) };
++    validate_frame_file(&file)?;
++    Ok(file)
++}
++
++pub(super) fn validate_frame_file(file: &File) -> io::Result<()> {
++    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
++    if flags < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    if (flags & libc::O_ACCMODE) != libc::O_RDWR || (flags & libc::O_APPEND) != 0 {
++        return Err(invalid("frame backing must be open read/write without append"));
++    }
++
++    let info = file.metadata()?;
++    if !info.is_file() || info.len() != FRAME_FILE_BYTES {
++        return Err(invalid("frame backing must be a regular file of exactly 12 MiB"));
++    }
++    Ok(())
++}
++
++#[derive(Debug, Eq, PartialEq)]
++pub struct Mapping {
++    pub file_offset: u64,
++    pub guest_address: u64,
++    pub length: u64,
++}
++
++/// Validate a mapping before touching the file or reconfiguring an aperture.
++pub fn validate_mapping(
++    guest_base: u64,
++    file_offset: u64,
++    window_offset: u64,
++    length: u64,
++) -> io::Result<Mapping> {
++    if length == 0
++        || [guest_base, file_offset, window_offset, length]
++            .iter()
++            .any(|value| value % DAX_GRANULE_BYTES != 0)
++    {
++        return Err(invalid("DAX mappings require nonempty, 2 MiB-aligned ranges"));
++    }
++    if file_offset.checked_add(length).filter(|end| *end <= FRAME_FILE_BYTES).is_none() {
++        return Err(invalid("DAX mapping exceeds the fixed file"));
++    }
++    if window_offset.checked_add(length).filter(|end| *end <= DAX_WINDOW_BYTES).is_none() {
++        return Err(invalid("DAX mapping exceeds the configured window"));
++    }
++    // Check the whole reserved window, which also bounds the mapped subrange.
++    guest_base.checked_add(DAX_WINDOW_BYTES).ok_or_else(|| invalid("DAX guest window address overflows"))?;
++    Ok(Mapping { file_offset, guest_address: guest_base + window_offset, length })
++}
++
++fn invalid(message: &'static str) -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidInput, message)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::fs::{self, OpenOptions};
++    use std::os::unix::fs::OpenOptionsExt;
++    use std::os::unix::net::UnixStream;
++    use std::path::PathBuf;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    struct Scratch(PathBuf);
++
++    impl Scratch {
++        fn create() -> Self {
++            static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
++            let path = std::env::temp_dir().join(format!(
++                "steaming-dax-validator-{}-{}",
++                std::process::id(),
++                NEXT_FILE.fetch_add(1, Ordering::Relaxed)
++            ));
++            let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).unwrap();
++            file.set_len(FRAME_FILE_BYTES).unwrap();
++            Self(path)
++        }
++    }
++
++    impl Drop for Scratch {
++        fn drop(&mut self) {
++            let _ = fs::remove_file(&self.0);
++        }
++    }
++
++    #[test]
++    fn owns_distinct_close_on_exec_fd() {
++        let scratch = Scratch::create();
++        let source = OpenOptions::new().read(true).write(true).open(&scratch.0).unwrap();
++        let backing = duplicate_frame_file(source.as_raw_fd()).unwrap();
++        assert_ne!(backing.as_raw_fd(), source.as_raw_fd());
++        let fd_flags = unsafe { libc::fcntl(backing.as_raw_fd(), libc::F_GETFD) };
++        assert!(fd_flags >= 0 && fd_flags & libc::FD_CLOEXEC != 0);
++        drop(source);
++        assert_eq!(backing.metadata().unwrap().len(), FRAME_FILE_BYTES);
++    }
++
++    #[test]
++    fn rejects_other_descriptor_modes_and_types() {
++        let scratch = Scratch::create();
++        let read_only = File::open(&scratch.0).unwrap();
++        let write_only = OpenOptions::new().write(true).open(&scratch.0).unwrap();
++        let append = OpenOptions::new().read(true).append(true).open(&scratch.0).unwrap();
++        let (socket, _peer) = UnixStream::pair().unwrap();
++        for fd in [read_only.as_raw_fd(), write_only.as_raw_fd(), append.as_raw_fd(), socket.as_raw_fd()] {
++            assert_eq!(duplicate_frame_file(fd).unwrap_err().kind(), io::ErrorKind::InvalidInput);
++        }
++        assert!(duplicate_frame_file(-1).is_err());
++    }
++
++    #[test]
++    fn requires_exact_backing_size() {
++        let scratch = Scratch::create();
++        let source = OpenOptions::new().read(true).write(true).open(&scratch.0).unwrap();
++        for size in [FRAME_FILE_BYTES - 1, FRAME_FILE_BYTES + 1] {
++            source.set_len(size).unwrap();
++            assert_eq!(duplicate_frame_file(source.as_raw_fd()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
++        }
++    }
++
++    #[test]
++    fn accepts_complete_and_last_valid_slices() {
++        let base = 1 << 32;
++        let chunk = DAX_GRANULE_BYTES;
++        assert_eq!(validate_mapping(base, 0, 0, FRAME_FILE_BYTES).unwrap().length, FRAME_FILE_BYTES);
++        assert_eq!(validate_mapping(base, FRAME_FILE_BYTES - chunk, DAX_WINDOW_BYTES - chunk, chunk).unwrap(),
++                   Mapping { file_offset: FRAME_FILE_BYTES - chunk, guest_address: base + DAX_WINDOW_BYTES - chunk, length: chunk });
++    }
++
++    #[test]
++    fn rejects_unaligned_empty_and_outside_slices() {
++        let base = 1 << 32;
++        let chunk = DAX_GRANULE_BYTES;
++        for (start, file, window, length) in [
++            (base + 1, 0, 0, chunk), (base, 1, 0, chunk), (base, 0, 1, chunk),
++            (base, 0, 0, chunk + 1), (base, 0, 0, 0), (base, FRAME_FILE_BYTES, 0, chunk),
++            (base, 0, DAX_WINDOW_BYTES, chunk),
++        ] {
++            assert!(validate_mapping(start, file, window, length).is_err());
++        }
++    }
++
++    #[test]
++    fn rejects_overflowing_file_window_and_guest_addresses() {
++        let chunk = DAX_GRANULE_BYTES;
++        let last_aligned = u64::MAX - (chunk - 1);
++        assert!(validate_mapping(0, last_aligned, 0, chunk).is_err());
++        assert!(validate_mapping(0, 0, last_aligned, chunk).is_err());
++        assert!(validate_mapping(last_aligned, 0, 0, chunk).is_err());
++    }
++}

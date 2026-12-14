@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Webbrowser
+Name[en]=Web Browsers
+Icon=internet-web-browser
+Exec=/usr/bin/python3 -B /etc/steaming-lab/desktop-apps/browser-store.py browsers
+Categories=Network;
+StartupNotify=false
+Actions=DefaultBrowser;
+
+[Desktop Action DefaultBrowser]
+Name=Standardbrowser auswählen
+Name[en]=Choose default browser
+Exec=/usr/bin/systemsettings kcm_componentchooser
